@@ -1,246 +1,175 @@
-# 8 Novel Patterns From My Claude Code Setup
+# Novel patterns from my Claude Code setup
 
-These are 8 things from my `~/.claude/` configuration that I haven't seen in other people's setups. Each has what it does, why it matters, where the file lives in my install, and minimal steps to replicate. You're already a Claude Code user, so I'm skipping the primer on what skills / agents / hooks / MCP are.
+*Updated 2026-07-28. Previous version (May 2026) described 8 patterns; several have changed substantially and four are new.*
 
-Recommended install order is the order below — early items are safety nets, later items are quality multipliers.
+These are the things in my `~/.claude/` that I haven't seen in other people's setups. Each has what it does, why it matters, where it lives, and how to replicate. You're already a Claude Code user, so no primer on skills/agents/hooks/MCP.
 
----
+> **The runnable version of all of this is [`claude-code-setup`](https://github.com/eric-basketbot/claude-code-setup)** — rules, agents, hooks, wrappers, and an installer. This doc is the *why*; that repo is the *what*. If you just want it working, start there and come back here for the reasoning.
 
-## 1. Mandatory worktree safety for parallel sessions
-
-**What it is.** A `SessionStart` hook that detects when more than one `claude` process is running in the same checkout, auto-creates a git worktree at `/tmp/<repo>-auto-<ts>-<pid>`, and prints a directive into the session telling Claude to `cd` into it before any `git add` / `git commit` / `git cherry-pick`.
-
-**Why it matters.** Parallel Claude sessions in the same checkout share one `.git/index`. If session A stages files and session B runs `git commit`, B sweeps up A's unrelated work into B's commit. I've lost work this way. The hook makes it impossible to repeat the mistake.
-
-**Where it lives.** Project-scoped: `<repo>/.claude/settings.json` (the hook entry) + `<repo>/scripts/claude-hooks/auto-worktree.sh` (the script). A short paragraph in the project's `CLAUDE.md` documents the manual fallback.
-
-**How to replicate.**
-
-1. Drop this script at `<repo>/scripts/claude-hooks/auto-worktree.sh` and `chmod +x` it:
-
-```bash
-#!/usr/bin/env bash
-set -uo pipefail
-CANONICAL="<absolute path to your repo>"
-
-TOP="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-if [[ -z "$TOP" || "$TOP" != "$CANONICAL" ]]; then exit 0; fi
-
-COUNT="$(pgrep -f 'claude --output-format stream-json' 2>/dev/null | wc -l | tr -d ' ')"
-if [[ "${COUNT:-0}" -lt 2 ]]; then exit 0; fi
-
-git -C "$CANONICAL" worktree prune 2>/dev/null || true
-SLUG="auto-$(date +%s)-$$"
-WT="/tmp/myrepo-$SLUG"
-BR="wt/$SLUG"
-
-if ! git -C "$CANONICAL" worktree add "$WT" -b "$BR" main >/tmp/wt-$$.log 2>&1; then
-  echo "PARALLEL_SESSION_WARNING — $COUNT claude processes detected; auto-worktree failed:"
-  cat /tmp/wt-$$.log
-  rm -f /tmp/wt-$$.log; exit 0
-fi
-rm -f /tmp/wt-$$.log
-
-cat <<EOF
-PARALLEL_SESSION_DETECTED — $COUNT claude processes are active in this checkout.
-Auto-worktree created: $WT (branch \`$BR\`).
-You MUST \`cd $WT\` before any \`git add\`, \`git commit\`, or \`git cherry-pick\`.
-EOF
-```
-
-2. Add the hook to `<repo>/.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "bash <repo>/scripts/claude-hooks/auto-worktree.sh", "timeout": 10 } ] }
-    ]
-  }
-}
-```
-
-3. Add a short rule to `CLAUDE.md` so Claude follows the directive even if the hook is bypassed.
-
-**Gotchas.** The `pgrep` pattern matches the `--output-format stream-json` flag the CLI uses internally — works for the desktop app and `claude` invocations. If you wrap Claude in a different launcher, adjust the pattern.
+Install order below is deliberate: early items are safety nets, later ones are quality multipliers.
 
 ---
 
-## 2. Codex adversarial review (3 hard gates)
+## 1. Mandatory worktree isolation for parallel sessions
 
-**What it is.** A rule + agent pair that puts OpenAI's Codex CLI in the loop as Claude's planning partner and pre-commit reviewer. Two AIs plan independently from your verbatim prompt, then converge or diverge. Codex re-reads the work twice more — once after implementation, once on the final diff.
+**What.** A `SessionStart` hook that detects multiple `claude` processes in one checkout, auto-creates a git worktree, and instructs the session to `cd` there before any git mutation. A `PreToolUse` hook then *blocks* `git add`/`commit`/`stash`/`reset --hard` in canonical while ≥2 sessions are alive.
 
-**Why it matters.** Single-model planning has a known blind-spot problem: a model reviewing its own work shares its own assumptions. Two-model consensus surfaces disagreements before code is written, when changing direction is cheap. In practice this catches architecture mistakes, edge cases, migration hazards, and test gaps that one reviewer alone misses.
+**Why.** Parallel sessions share one `.git/index`. Session A stages files, session B commits, and B sweeps up A's unrelated work. I've lost work this way. Discipline doesn't fix it; enforcement does.
 
-**Where it lives.** `~/.claude/rules/codex-adversarial-review.md` (the rule) + `~/.claude/agents/codex-reviewer.md` (the agent that wraps `codex exec review --base | --uncommitted | --commit`).
+**Two things I got wrong the first time**, both worth stealing:
 
-**How to replicate.**
+- 🔴 **The worktree base was `/tmp/`.** macOS wipes `/tmp/` on reboot. That wipe destroyed uncommitted work. It's now `~/.agent-worktrees/`. If you build this, put it somewhere reboot-survivable.
+- 🔴 **Auto-worktrees branch from your *stale local* main** — the hook doesn't fetch. I spent real time debugging a bug that had been fixed upstream a week earlier. Run `git rev-list --count main..origin/main` before you trust anything.
 
-1. Install Codex CLI: `brew install codex`, then `codex login`.
-2. Ask me for both files — `codex-adversarial-review.md` and `codex-reviewer.md`. They're a few hundred lines combined and the wording matters; better to copy than retype.
-3. The rule defines three hard gates:
-   - **Planning**: dispatch `codex exec --full-auto "<user prompt verbatim>"` in parallel with Claude's own plan. Diff the two on approach, files touched, sequencing. Aligned → unified plan. Divergent → one round of mutual critique. Still split → `AskUserQuestion` with both options.
-   - **Post-implementation**: invoke the `codex-reviewer` agent on `--uncommitted` immediately after coding, before the test suite runs. Focus: implementation bugs, missed edge cases, migration hazards, test gaps.
-   - **Pre-commit**: same agent on `--uncommitted` after tests pass and before `git commit`.
-4. The rule defines what counts as "non-trivial" so trivial fixes skip the gates: typo, single-line, rename, comment, formatting, config-only, test-only.
+**Also.** macOS TCC blocks launchd-spawned bash from reading scripts under `~/Downloads`/`~/Documents`, which silently kills the cleanup reapers. The SessionEnd hook still works, so only crash-recovery is dead — the failure you don't notice until you need it.
 
-**Gotchas.** Hard gate semantics — when Codex returns findings, surface verbatim and stop. Don't autonomously override even findings that look like false positives. Cost is 1–3 min per gate; the cost buys catching blind spots Claude shares with itself.
+**Replicate.** [`project-overlay/multi-session-worktrees/`](https://github.com/eric-basketbot/claude-code-setup/tree/main/project-overlay/multi-session-worktrees) — one installer, per project.
 
 ---
 
-## 3. Hookify plugin — turn preferences into actual hooks
+## 2. Five-vendor adversarial review at three hard gates
 
-**What it is.** A plugin that translates "from now on when X happens, do Y" preferences into real `PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop` hooks in `settings.json`. It also exposes `/hookify`, `/hookify-list`, and `/hookify-configure` slash commands.
+**What.** Every non-trivial change is reviewed by Claude + Codex (OpenAI) + Kimi (Moonshot) + GLM (Zhipu) + CodeRabbit, at planning, post-implementation, and pre-commit. Findings are surfaced verbatim, grouped by reviewer, and **work stops** until I decide.
 
-**Why it matters.** This is the multiplier — once installed, every "remember to do X" or "stop doing Y" request becomes a real hook the harness enforces, instead of a memory entry Claude has to recall. Memory-based preferences are unreliable; hooks are deterministic.
+**Changed since last version:** this was 3 vendors. Gemini was on the panel, then removed permanently in July after two rounds of fabricated findings — *not* for cost, which is why "it's free on Antigravity now" didn't bring it back.
 
-**Where it lives.** `~/.claude/plugins/hookify/` (Python hooks at `pretooluse.py`, `posttooluse.py`, `userpromptsubmit.py`, `stop.py`) + `~/.claude/commands/hookify*.md` for the commands. Wired into the global hook chain via `~/.claude/settings.json`.
+**Why.** A model reviewing its own work shares its own assumptions. Two models with overlapping training data still share most of them. The signal comes from stacking harness diversity (agentic file reads vs. AST+lint vs. isolated-worktree pass) on vendor diversity (four different training corpora). Measured cross-model agreement in practice: ~30%. One reviewer was not enough.
 
-**How to replicate.** Ask me for the plugin bundle — it's not on a public registry I know of. Once installed, the workflow is: type `/hookify`, describe the behavior to prevent or enforce, and the command writes the rule file + updates `settings.json`.
+**The parts people skip and shouldn't:**
 
-**Gotchas.** Hook timeouts default short (10s in mine). If you write a hook that does network I/O, raise the timeout in the settings entry or it'll silently fail.
+- **A "non-trivial" definition** so the gate doesn't fire on typos. Without it you'll disable the whole thing within a week.
+- **A hallucination counter.** Grep-verify every cited symbol before acting on a finding. Two verified fabrications = that reviewer is benched for the session. This is the mechanism that actually removed Gemini — not vibes.
+- **The human as tiebreaker.** Claude never autonomously overrules a reviewer, including on findings that look obviously wrong.
 
----
-
-## 4. Continuous-learning instinct system
-
-**What it is.** A skill (`continuous-learning-v2`) that observes sessions via hooks, distills patterns into atomic confidence-scored "instincts," and provides a path to evolve high-confidence instincts into proper skills, commands, or agents.
-
-**Why it matters.** Most "remember this" systems just append to a flat memory file that grows forever and contaminates across projects. This one separates **project-scoped** instincts (only fire in the project where they were learned) from **global** instincts (apply everywhere) — preventing the failure mode where a rule learned in Project A starts misfiring in Project B.
-
-**Where it lives.** `~/.claude/skills/continuous-learning-v2/` with `SKILL.md`, `agents/`, `hooks/`, `scripts/`, `config.json`. Slash commands: `/instinct-status`, `/instinct-export`, `/instinct-import`, `/promote` (project → global), `/projects` (list per-project stats), `/evolve` (analyze instincts and suggest skills/commands/agents to crystallize them into).
-
-**How to replicate.** Ask me for the skill bundle. The interesting part is the lifecycle: instincts start at low confidence, gain confidence with reinforcement, and become candidates for evolution into a skill once they cross a threshold.
-
-**Gotchas.** The hook overhead is small but non-zero. If your sessions are extremely high-frequency (autonomous loops), tune `config.json` to throttle observation.
+**Replicate.** [`docs/review-panel.md`](https://github.com/eric-basketbot/claude-code-setup/blob/main/docs/review-panel.md). Start with two vendors; the 1→2 jump is most of the value.
 
 ---
 
-## 5. Memory health audit + launchd quarantine
+## 3. Planning by editorial harvest, not consensus *(new)*
 
-**What it is.** A `launchd` agent that runs a Python audit script twice a day. Stale memory files (untouched for 180 days) get moved into a `memory-repository/` quarantine directory rather than deleted, so they're recoverable but stop polluting the always-loaded index.
+**What.** Four models write *independent* plans from my verbatim prompt. Claude then steelmans each one — explicitly naming what each got right that the others missed — and grafts the best pieces into a single coherent plan.
 
-**Why it matters.** Memory entries silently rot — facts that were true a year ago aren't anymore, but Claude keeps citing them. Manual pruning never happens. Auto-quarantine keeps the index lean without losing history.
+**Why this replaced voting.** Voting optimizes for the median plan. The best idea in a planning round is frequently in the plan the other three disagree with: a cheaper migration path, an ordering constraint nobody else caught. A vote deletes exactly that.
 
-**Where it lives.** `~/Library/LaunchAgents/<reverse-dns>.memory-health.plist` + `~/.claude/hooks/<your-prefix>_memory_health_audit.py`. Logs at `/tmp/<label>.out.log` and `/tmp/<label>.err.log`.
+The second-order effect is what makes it worth the change: under harvesting, disagreement is *raw material* rather than a stalemate, so more voices is strictly better. I removed all cost/task gating on who gets invited.
 
-**How to replicate.**
+**The trap.** Editor bias. Without a forced steelman step, the host quietly prefers its own plan and takes one token idea from each of the others. The steelman isn't ceremony; it's the whole mechanism.
 
-1. Drop a Python script at `~/.claude/hooks/memory_health_audit.py` that walks your memory dir, checks `mtime`, and `mv`s anything older than 180 days into `memory-repository/`. Add `--dry-run` and `--apply` flags.
-2. Drop this plist at `~/Library/LaunchAgents/com.<you>.memory-health.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.you.memory-health</string>
-  <key>ProgramArguments</key><array>
-    <string>/usr/bin/python3</string>
-    <string>/Users/you/.claude/hooks/memory_health_audit.py</string>
-    <string>--apply</string>
-  </array>
-  <key>StartCalendarInterval</key><array>
-    <dict><key>Hour</key><integer>7</integer><key>Minute</key><integer>7</integer></dict>
-    <dict><key>Hour</key><integer>19</integer><key>Minute</key><integer>7</integer></dict>
-  </array>
-  <key>RunAtLoad</key><false/>
-  <key>StandardOutPath</key><string>/tmp/memory-health.out.log</string>
-  <key>StandardErrorPath</key><string>/tmp/memory-health.err.log</string>
-</dict></plist>
-```
-
-3. `launchctl load ~/Library/LaunchAgents/com.you.memory-health.plist`.
-
-**Gotchas.** Missing memory? Always `grep -r "<term>" ~/.claude/.../memory-repository/` first before assuming it was never written.
+**Replicate.** [`docs/planning-by-harvest.md`](https://github.com/eric-basketbot/claude-code-setup/blob/main/docs/planning-by-harvest.md).
 
 ---
 
-## 6. NanoClaw REPL + `/claw` skill
+## 4. A shared contract that overrides both hosts' docs *(new)*
 
-**What it is.** A zero-dependency persistent REPL built on top of `claude -p`, with model routing (Haiku for cheap turns, Sonnet for default, Opus for hard reasoning), branching, manual compaction, transcript export, and per-session metrics.
+**What.** One file — `rules/multi-ai-harness.md` — loaded by both Claude and Codex, holding all panel *facts*: rosters, model IDs, waterfalls, permission matrix, quorum tables. It explicitly **overrides host-specific docs on conflict**.
 
-**Why it matters.** The standard interactive Claude session is one linear thread. NanoClaw lets you fork off a side conversation, route a turn to a cheaper model when the question is simple, compact at logical breakpoints instead of arbitrary auto-compaction, and export the whole thing for review later.
+**Why.** I had panel facts duplicated across five documents. They rotted at five different rates, and I couldn't tell which was current. Centralizing facts means the procedure docs can go stale without becoming *dangerous* — the contract still wins.
 
-**Where it lives.** `~/.claude/skills/nanoclaw-repl/SKILL.md` (the spec) + `~/.claude/commands/claw.md` (the launcher).
-
-**How to replicate.** Ask me for the bundle. Worth it if you find yourself wanting to A/B prompts or run quick offline reasoning side-channels without spinning up a full session.
-
-**Gotchas.** Stateful — the REPL holds session state in memory, so closing the terminal nukes it unless you `/export` first.
+Split: **facts** in the contract, **procedure** in host docs. A rule like "dispatch the codex-reviewer agent" is meaningless to Codex and shouldn't be shared with it.
 
 ---
 
-## 7. Domain-shaped operational commands (the meta-pattern)
+## 5. Implementation fallback when the host model degrades *(new)*
 
-**What it is.** Not a single artifact — a *practice*. Every painful operation in your project that has a non-obvious rule (which DB pool to use, which proxy tier, when to rebuild a Docker image, how to wait on a long job) becomes a `/command` so the rule is encoded once and Claude re-applies it automatically.
+**What.** When my session drops to a fallback model after a usage limit, it **keeps** orchestration, git, and review dispatch, and **delegates implementation** down a ladder: Codex → Kimi managed → Kimi paid API → weaker Codex → do-it-myself-and-report.
 
-**Why it matters.** Memory rules ("remember PgBouncer kills session state") get cited inconsistently. Slash commands enforce the rule at invocation time — the user types `/run-query "..."` and the command's body is the rule. The rule can't be forgotten because it's not memory, it's the command body.
+**Why.** The harness silently swaps in a weaker model and the conversation reads exactly the same. You now have a less capable model writing production code at the moment you're least likely to notice. Orchestration degrades gracefully under a weaker model; implementation doesn't. So split them.
 
-**Where it lives.** `~/.claude/commands/` for global commands, or `<repo>/.claude/commands/` for project-specific ones.
+**The invariant that matters most:** *every rung change requires an untouched workspace.* If an engine died halfway and left edits, the ladder **stops** rather than retrying. Re-running the original task over a partial diff is how you get two half-implementations layered on each other with no way to separate them afterwards.
 
-**How to replicate.** Audit your own project for painful ops:
+**And:** whichever engine wrote the diff reviews it **advisory-only** — excluded from convergence counting. Quorum recomputes from the remaining panel.
 
-1. Each time you find yourself reminding Claude of the same constraint twice ("use the direct connection for DDL," "run the X step before deploying," "wait at least N minutes between retries"), that's a candidate.
-2. Write a slash command at `<repo>/.claude/commands/<name>.md` with frontmatter (`description`, optional `argument-hint`, optional `allowed-tools`) and a body that walks the procedure.
-3. Use `$ARGUMENTS` in the body for parameterization.
-
-The pattern works because the friction of typing `/cmd` is lower than the friction of remembering the rule.
-
-**Gotchas.** Don't wrap operations that are already trivial — the abstraction tax exceeds the rule-encoding benefit. Reserve commands for ops where the rule is non-obvious and the cost of getting it wrong is high.
+**Replicate.** [`docs/implementation-fallback.md`](https://github.com/eric-basketbot/claude-code-setup/blob/main/docs/implementation-fallback.md).
 
 ---
 
-## 8. Grafana MCP with separate per-tool tokens for Claude vs Codex
+## 6. Config audit + one-way Codex sync *(new)*
 
-**What it is.** The official `mcp-grafana` stdio server wired into both Claude and Codex CLI, but with **two separate service-account tokens** sharing one underlying Grafana service account.
+**What.** 22 checks across both assistants' rules, skills, hooks, plugins, credentials, and memory. Plus a generator that produces Codex's `AGENTS.md` from Claude-owned sources, with a content digest so hand-edits are detectable.
 
-**Why it matters.** When two AIs both have Grafana write access, you want to know which one made which annotation, dashboard edit, or alert change. Separate tokens make the audit log unambiguous and let you revoke either tool independently without breaking the other.
+**Why.** Two assistants against one repo drift apart invisibly. You write a rule for Claude, paste it into Codex's config, edit the Claude copy six weeks later, and now two assistants follow two versions of one rule with nothing to tell you.
 
-**Where it lives.** Claude side: `~/.claude.json` under `mcpServers.grafana` (or per-project under `projects."<repo>".mcpServers.grafana`). Codex side: `~/.codex/config.toml` under `[mcp_servers.grafana]`.
+**🔴 The lesson that generalizes beyond this tool:** `0 findings; 0 failed checks` is *also* the exact output of an audit that silently didn't run. That fail-open signature bit me. Now I prove liveness with a planted canary before believing any green result.
 
-**How to replicate.**
-
-1. `brew install mcp-grafana`.
-2. In Grafana Cloud, create one service account (e.g. `sa-ai-tools`) with the roles you want. Issue **two** tokens against it — one labeled `claude`, one labeled `codex`. Store them somewhere safe.
-3. Claude config (`~/.claude.json`):
-
-```json
-{
-  "mcpServers": {
-    "grafana": {
-      "type": "stdio",
-      "command": "/opt/homebrew/bin/mcp-grafana",
-      "args": ["-t", "stdio"],
-      "env": {
-        "GRAFANA_URL": "https://<your-tenant>.grafana.net",
-        "GRAFANA_SERVICE_ACCOUNT_TOKEN": "<claude token>"
-      }
-    }
-  }
-}
-```
-
-4. Codex config (`~/.codex/config.toml`):
-
-```toml
-[mcp_servers.grafana]
-command = "/opt/homebrew/bin/mcp-grafana"
-args = ["-t", "stdio"]
-
-[mcp_servers.grafana.env]
-GRAFANA_URL = "https://<your-tenant>.grafana.net"
-GRAFANA_SERVICE_ACCOUNT_TOKEN = "<codex token>"
-```
-
-**Gotchas.** Use `GRAFANA_SERVICE_ACCOUNT_TOKEN`, not `GRAFANA_API_KEY` — the latter is deprecated in `mcp-grafana 0.13+` and emits a warning every startup that pollutes your logs.
+Any check whose "all clear" is indistinguishable from "I didn't check" needs a liveness proof, not a glance.
 
 ---
 
-## Install order, recap
+## 7. Keychain credential broker for MCP *(new)*
 
-1. **Worktree safety** first — it costs almost nothing and blocks the most expensive class of mistake.
-2. **Codex review** second — the planning gate alone changes how you approach non-trivial work.
-3. **Hookify** third — once installed, you'll start using it for everything else.
-4. **Continuous-learning** fourth — needs a few weeks of use before instincts mature.
-5–8 are independent and can be added in any order.
+**What.** A small wrapper that fetches a secret from the macOS Keychain and injects it into a child process's environment, so `.mcp.json` contains a *service name* instead of a token.
 
-If you want any of the bundled artifacts (Hookify plugin, continuous-learning skill, NanoClaw, the codex rule + agent), just ping me — they're easier to send than to recreate.
+**Why.** The audit's `security.config_files` check flagged a plaintext `export ZAI_API_KEY=` in my `~/.zshrc`. It had been sitting there for weeks doing nothing wrong — until the day I'd share my screen.
+
+**Two guardrails**, because a generic "fetch any key, run any command" tool is itself an exfiltration primitive: the credential mapping is allowlisted, and the command is **pinned per credential** — the Grafana token can only ever launch `mcp-grafana` with exactly those args.
+
+**⚠️ The `security` gotcha that cost me an hour:** `-w` must be the **final argument with nothing after it**, so it prompts. A flag placed after `-w` is silently stored *as the password*. My `-w -U` ordering stored the literal string `-U`. Exit 0, no prompt, no error.
+
+**Per-tool tokens:** two tokens against one service account, one per assistant. The audit log stays unambiguous and you can revoke either independently.
+
+---
+
+## 8. Memory as a three-tier router
+
+**What.** `MEMORY.md` is the only auto-loaded file. It contains *only* red-flag rules (≤1 line each) and one routing line per topic folder. Detail lives in `<topic>/index.md` → `<topic>/<note>.md`.
+
+**Changed since last version:** this was a flat index, one line per note. That stopped scaling around a few hundred notes — the index itself became the thing too big to load. I'm now at **763 notes behind a ~200-line router**, and adding the 764th costs nothing at session start.
+
+**The one rule that keeps it alive: never append detail to `MEMORY.md`.** Every memory system dies the same way — someone decides their one fact is important enough for the top-level file, then everyone does.
+
+**Plus a lifecycle:** a launchd job quarantines stale notes into `memory-repository/` (recoverable for 180 days) rather than deleting them, rotates session logs, and snapshots conversations so recall survives context compaction.
+
+**Gotcha.** Memory "missing"? `grep memory-repository/` **first**. It was quarantined as designed, not lost.
+
+---
+
+## 9. Hookify — turning preferences into actual hooks
+
+**What.** A plugin that translates "from now on when X, do Y" into real `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop` hooks.
+
+**Why.** It's the multiplier. Memory-based preferences are recalled inconsistently; hooks are deterministic. Once installed, every "remember to…" becomes enforcement instead of a note.
+
+**Gotcha.** Hook timeouts are short by default (10s here). Network I/O in a hook needs a raised timeout or it fails silently.
+
+**Replicate.** Ask me for the plugin bundle — not on a public registry I know of.
+
+---
+
+## 10. Domain-shaped operational commands (the meta-pattern)
+
+**What.** Not an artifact — a practice. Every painful operation with a non-obvious rule (which DB pool for DDL, which proxy tier, how to wait on a long job) becomes a `/command` so the rule is encoded once.
+
+**Why.** Memory rules get cited inconsistently. A slash command enforces the rule at invocation time, because the command body *is* the rule. It can't be forgotten — it isn't being recalled.
+
+**How to find yours.** Each time you remind Claude of the same constraint twice, that's a candidate. Write `<repo>/.claude/commands/<name>.md` with frontmatter and a procedure body; use `$ARGUMENTS` to parameterize.
+
+**Gotcha.** Don't wrap operations that are already trivial — the abstraction tax exceeds the benefit. Reserve it for where the rule is non-obvious *and* getting it wrong is expensive.
+
+---
+
+## What changed since the May 2026 version
+
+| | Then | Now |
+|---|---|---|
+| Review panel | 3 vendors (Claude/Codex/CodeRabbit) | 5 (+ Kimi, GLM); Gemini permanently out |
+| Planning | Two-model consensus, vote on divergence | Four independent plans, editorial harvest |
+| Config | Per-host, hand-synced | Shared contract + generated Codex files + 22-check audit |
+| Secrets | `export` in `~/.zshrc` | macOS Keychain + allowlisted broker |
+| Memory | Flat index | Three-tier router (763 notes) |
+| Model degradation | Unhandled | Implementation-fallback ladder |
+| Worktree base | `/tmp/` | `~/.agent-worktrees/` (after a reboot ate my work) |
+
+**Dropped from the list:** NanoClaw REPL and the continuous-learning instinct system — both still installed, but I no longer use them enough to recommend. The Grafana per-tool-token pattern was generalized into the Keychain broker (#7).
+
+---
+
+## Install order
+
+1. **Worktree isolation** — costs nothing, blocks the most expensive mistake.
+2. **Review panel**, starting with two vendors.
+3. **Hookify** — after this you'll use it for everything else.
+4. **Memory router** — pays off in week three, not day one.
+5. **5–7** (fallback ladder, config audit, Keychain broker) once you're running two assistants.
+6. **Domain commands** — continuously, as friction appears.
+
+Everything except Hookify is in [`claude-code-setup`](https://github.com/eric-basketbot/claude-code-setup) with an installer. Ping me for the Hookify bundle.
