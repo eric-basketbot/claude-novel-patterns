@@ -131,7 +131,15 @@ Any check whose "all clear" is indistinguishable from "I didn't check" needs a l
 
 **Gotcha.** Hook timeouts are short by default (10s here). Network I/O in a hook needs a raised timeout or it fails silently.
 
-**Replicate.** Ask me for the plugin bundle — not on a public registry I know of.
+**Replicate.** It's an Anthropic-authored plugin in the official marketplace — just install it:
+
+```
+/plugin install hookify@claude-plugins-official
+```
+
+Source: [anthropics/claude-plugins-public](https://github.com/anthropics/claude-plugins-public/tree/main/plugins/hookify). Then `/hookify <describe the behavior>` writes the rule file and wires the hook. Rules are markdown with YAML frontmatter, so they diff and review like anything else.
+
+*(An earlier version of this doc said "ask me for the bundle — not on a public registry I know of." That was wrong: it's on the official one, by Anthropic.)*
 
 ---
 
@@ -172,4 +180,6 @@ Any check whose "all clear" is indistinguishable from "I didn't check" needs a l
 5. **5–7** (fallback ladder, config audit, Keychain broker) once you're running two assistants.
 6. **Domain commands** — continuously, as friction appears.
 
-Everything except Hookify is in [`claude-code-setup`](https://github.com/eric-basketbot/claude-code-setup) with an installer. Ping me for the Hookify bundle.
+Everything here is publicly installable. Patterns 1–8 and 10 live in [`claude-code-setup`](https://github.com/eric-basketbot/claude-code-setup) with an installer; Hookify (#9) comes from Anthropic's official marketplace.
+
+Questions or corrections: open an issue on either repo.
