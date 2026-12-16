@@ -1,185 +1,110 @@
-# Novel patterns from my Claude Code setup
+# Working with coding assistants
 
-*Updated 2026-07-28. Previous version (May 2026) described 8 patterns; several have changed substantially and four are new.*
+Version 2.0
 
-These are the things in my `~/.claude/` that I haven't seen in other people's setups. Each has what it does, why it matters, where it lives, and how to replicate. You're already a Claude Code user, so no primer on skills/agents/hooks/MCP.
+I start with a change I can check myself.  For a keyboard fix, I put the mouse down and try it.  When I ask for another review, I want to know which change the reviewer saw and what they tried.
 
-> **The runnable version of all of this is [`claude-code-setup`](https://github.com/eric-basketbot/claude-code-setup)** — rules, agents, hooks, wrappers, and an installer. This doc is the *why*; that repo is the *what*. If you just want it working, start there and come back here for the reasoning.
+The first nine practices work with one assistant.  The next nine are useful when you have more than one checkout, reviewer or job running.  Each of the [two examples](#two-fictional-examples) is fictional.
 
-Install order below is deliberate: early items are safety nets, later ones are quality multipliers.
+The [companion setup](https://github.com/eric-basketbot/claude-code-setup) includes a local installer for Claude Code and an optional patch reviewer for Claude Code and Codex.  You can use the practices below with other tools.  From the setup checkout in macOS Terminal or a Linux shell, preview one profile before installing it.
 
----
-
-## 1. Mandatory worktree isolation for parallel sessions
-
-**What.** A `SessionStart` hook that detects multiple `claude` processes in one checkout, auto-creates a git worktree, and instructs the session to `cd` there before any git mutation. A `PreToolUse` hook then *blocks* `git add`/`commit`/`stash`/`reset --hard` in canonical while ≥2 sessions are alive.
-
-**Why.** Parallel sessions share one `.git/index`. Session A stages files, session B commits, and B sweeps up A's unrelated work. I've lost work this way. Discipline doesn't fix it; enforcement does.
-
-**Two things I got wrong the first time**, both worth stealing:
-
-- 🔴 **The worktree base was `/tmp/`.** macOS wipes `/tmp/` on reboot. That wipe destroyed uncommitted work. It's now `~/.agent-worktrees/`. If you build this, put it somewhere reboot-survivable.
-- 🔴 **Auto-worktrees branch from your *stale local* main** — the hook doesn't fetch. I spent real time debugging a bug that had been fixed upstream a week earlier. Run `git rev-list --count main..origin/main` before you trust anything.
-
-**Also.** macOS TCC blocks launchd-spawned bash from reading scripts under `~/Downloads`/`~/Documents`, which silently kills the cleanup reapers. The SessionEnd hook still works, so only crash-recovery is dead — the failure you don't notice until you need it.
-
-**Replicate.** [`project-overlay/multi-session-worktrees/`](https://github.com/eric-basketbot/claude-code-setup/tree/main/project-overlay/multi-session-worktrees) — one installer, per project.
-
----
-
-## 2. Five-vendor adversarial review at three hard gates
-
-**What.** Every non-trivial change is reviewed by Claude + Codex (OpenAI) + Kimi (Moonshot) + GLM (Zhipu) + CodeRabbit, at planning, post-implementation, and pre-commit. Findings are surfaced verbatim, grouped by reviewer, and **work stops** until I decide.
-
-**Changed since last version:** this was 3 vendors. Gemini was on the panel, then removed permanently in July after two rounds of fabricated findings — *not* for cost, which is why "it's free on Antigravity now" didn't bring it back.
-
-**Why.** A model reviewing its own work shares its own assumptions. Two models with overlapping training data still share most of them. The signal comes from stacking harness diversity (agentic file reads vs. AST+lint vs. isolated-worktree pass) on vendor diversity (four different training corpora). Measured cross-model agreement in practice: ~30%. One reviewer was not enough.
-
-**The parts people skip and shouldn't:**
-
-- **A "non-trivial" definition** so the gate doesn't fire on typos. Without it you'll disable the whole thing within a week.
-- **A hallucination counter.** Grep-verify every cited symbol before acting on a finding. Two verified fabrications = that reviewer is benched for the session. This is the mechanism that actually removed Gemini — not vibes.
-- **The human as tiebreaker.** Claude never autonomously overrules a reviewer, including on findings that look obviously wrong.
-
-**Replicate.** [`docs/review-panel.md`](https://github.com/eric-basketbot/claude-code-setup/blob/main/docs/review-panel.md). Start with two vendors; the 1→2 jump is most of the value.
-
----
-
-## 3. Planning by editorial harvest, not consensus *(new)*
-
-**What.** Four models write *independent* plans from my verbatim prompt. Claude then steelmans each one — explicitly naming what each got right that the others missed — and grafts the best pieces into a single coherent plan.
-
-**Why this replaced voting.** Voting optimizes for the median plan. The best idea in a planning round is frequently in the plan the other three disagree with: a cheaper migration path, an ordering constraint nobody else caught. A vote deletes exactly that.
-
-The second-order effect is what makes it worth the change: under harvesting, disagreement is *raw material* rather than a stalemate, so more voices is strictly better. I removed all cost/task gating on who gets invited.
-
-**The trap.** Editor bias. Without a forced steelman step, the host quietly prefers its own plan and takes one token idea from each of the others. The steelman isn't ceremony; it's the whole mechanism.
-
-**Replicate.** [`docs/planning-by-harvest.md`](https://github.com/eric-basketbot/claude-code-setup/blob/main/docs/planning-by-harvest.md).
-
----
-
-## 4. A shared contract that overrides both hosts' docs *(new)*
-
-**What.** One file — `rules/multi-ai-harness.md` — loaded by both Claude and Codex, holding all panel *facts*: rosters, model IDs, waterfalls, permission matrix, quorum tables. It explicitly **overrides host-specific docs on conflict**.
-
-**Why.** I had panel facts duplicated across five documents. They rotted at five different rates, and I couldn't tell which was current. Centralizing facts means the procedure docs can go stale without becoming *dangerous* — the contract still wins.
-
-Split: **facts** in the contract, **procedure** in host docs. A rule like "dispatch the codex-reviewer agent" is meaningless to Codex and shouldn't be shared with it.
-
----
-
-## 5. Implementation fallback when the host model degrades *(new)*
-
-**What.** When my session drops to a fallback model after a usage limit, it **keeps** orchestration, git, and review dispatch, and **delegates implementation** down a ladder: Codex → Kimi managed → Kimi paid API → weaker Codex → do-it-myself-and-report.
-
-**Why.** The harness silently swaps in a weaker model and the conversation reads exactly the same. You now have a less capable model writing production code at the moment you're least likely to notice. Orchestration degrades gracefully under a weaker model; implementation doesn't. So split them.
-
-**The invariant that matters most:** *every rung change requires an untouched workspace.* If an engine died halfway and left edits, the ladder **stops** rather than retrying. Re-running the original task over a partial diff is how you get two half-implementations layered on each other with no way to separate them afterwards.
-
-**And:** whichever engine wrote the diff reviews it **advisory-only** — excluded from convergence counting. Quorum recomputes from the remaining panel.
-
-**Replicate.** [`docs/implementation-fallback.md`](https://github.com/eric-basketbot/claude-code-setup/blob/main/docs/implementation-fallback.md).
-
----
-
-## 6. Config audit + one-way Codex sync *(new)*
-
-**What.** 22 checks across both assistants' rules, skills, hooks, plugins, credentials, and memory. Plus a generator that produces Codex's `AGENTS.md` from Claude-owned sources, with a content digest so hand-edits are detectable.
-
-**Why.** Two assistants against one repo drift apart invisibly. You write a rule for Claude, paste it into Codex's config, edit the Claude copy six weeks later, and now two assistants follow two versions of one rule with nothing to tell you.
-
-**🔴 The lesson that generalizes beyond this tool:** `0 findings; 0 failed checks` is *also* the exact output of an audit that silently didn't run. That fail-open signature bit me. Now I prove liveness with a planted canary before believing any green result.
-
-Any check whose "all clear" is indistinguishable from "I didn't check" needs a liveness proof, not a glance.
-
----
-
-## 7. Keychain credential broker for MCP *(new)*
-
-**What.** A small wrapper that fetches a secret from the macOS Keychain and injects it into a child process's environment, so `.mcp.json` contains a *service name* instead of a token.
-
-**Why.** The audit's `security.config_files` check flagged a plaintext `export ZAI_API_KEY=` in my `~/.zshrc`. It had been sitting there for weeks doing nothing wrong — until the day I'd share my screen.
-
-**Two guardrails**, because a generic "fetch any key, run any command" tool is itself an exfiltration primitive: the credential mapping is allowlisted, and the command is **pinned per credential** — the Grafana token can only ever launch `mcp-grafana` with exactly those args.
-
-**⚠️ The `security` gotcha that cost me an hour:** `-w` must be the **final argument with nothing after it**, so it prompts. A flag placed after `-w` is silently stored *as the password*. My `-w -U` ordering stored the literal string `-U`. Exit 0, no prompt, no error.
-
-**Per-tool tokens:** two tokens against one service account, one per assistant. The audit log stays unambiguous and you can revoke either independently.
-
----
-
-## 8. Memory as a three-tier router
-
-**What.** `MEMORY.md` is the only auto-loaded file. It contains *only* red-flag rules (≤1 line each) and one routing line per topic folder. Detail lives in `<topic>/index.md` → `<topic>/<note>.md`.
-
-**Changed since last version:** this was a flat index, one line per note. That stopped scaling around a few hundred notes — the index itself became the thing too big to load. I'm now at **763 notes behind a ~200-line router**, and adding the 764th costs nothing at session start.
-
-**The one rule that keeps it alive: never append detail to `MEMORY.md`.** Every memory system dies the same way — someone decides their one fact is important enough for the top-level file, then everyone does.
-
-**Plus a lifecycle:** a launchd job quarantines stale notes into `memory-repository/` (recoverable for 180 days) rather than deleting them, rotates session logs, and snapshots conversations so recall survives context compaction.
-
-**Gotcha.** Memory "missing"? `grep memory-repository/` **first**. It was quarantined as designed, not lost.
-
----
-
-## 9. Hookify — turning preferences into actual hooks
-
-**What.** A plugin that translates "from now on when X, do Y" into real `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop` hooks.
-
-**Why.** It's the multiplier. Memory-based preferences are recalled inconsistently; hooks are deterministic. Once installed, every "remember to…" becomes enforcement instead of a note.
-
-**Gotcha.** Hook timeouts are short by default (10s here). Network I/O in a hook needs a raised timeout or it fails silently.
-
-**Replicate.** It's an Anthropic-authored plugin in the official marketplace — just install it:
-
-```
-/plugin install hookify@claude-plugins-official
+```sh
+./install.sh --starter --dry-run
+./install.sh --advanced --dry-run
 ```
 
-Source: [anthropics/claude-plugins-public](https://github.com/anthropics/claude-plugins-public/tree/main/plugins/hookify). Then `/hookify <describe the behavior>` writes the rule file and wires the hook. Rules are markdown with YAML frontmatter, so they diff and review like anything else.
+## Starter patterns
 
-*(An earlier version of this doc said "ask me for the bundle — not on a public registry I know of." That was wrong: it's on the official one, by Anthropic.)*
+### 1.  Describe what done looks like
 
----
+A request like “fix the menu” leaves room for several different fixes.  Write down what the user should be able to do and how to try it.  Before work starts, check that each requested outcome has an observable result.
 
-## 10. Domain-shaped operational commands (the meta-pattern)
+### 2.  Set the scope before work starts
 
-**What.** Not an artifact — a practice. Every painful operation with a non-obvious rule (which DB pool for DDL, which proxy tier, how to wait on a long job) becomes a `/command` so the rule is encoded once.
+A small fix can pick up unrelated changes.  Name the files or feature the assistant can change and give it only the access the task needs.  Before review, run `git status --short` and `git diff HEAD`.  Look at any untracked files and read the diff for anything outside that scope.
 
-**Why.** Memory rules get cited inconsistently. A slash command enforces the rule at invocation time, because the command body *is* the rule. It can't be forgotten — it isn't being recalled.
+### 3.  Keep project memory with the project
 
-**How to find yours.** Each time you remind Claude of the same constraint twice, that's a candidate. Write `<repo>/.claude/commands/<name>.md` with frontmatter and a procedure body; use `$ARGUMENTS` to parameterize.
+A fresh session may miss decisions made in earlier chats.  Keep a short project note with the current decisions, the usual checks, and links to detail.  Open a fresh session and ask it to find the relevant decision and its source.
 
-**Gotcha.** Don't wrap operations that are already trivial — the abstraction tax exceeds the benefit. Reserve it for where the rule is non-obvious *and* getting it wrong is expensive.
+### 4.  Write shared rules once
 
----
+When each assistant has its own copy of a project rule, the copies can drift.  Put shared rules in one project file and point each assistant to it through its own configuration.  Keep tool-specific steps in that tool's instructions.  Open a fresh session in each tool and ask it to point to the same rule.
 
-## What changed since the May 2026 version
+### 5.  Give each role a clear job
 
-| | Then | Now |
-|---|---|---|
-| Review panel | 3 vendors (Claude/Codex/CodeRabbit) | 5 (+ Kimi, GLM); Gemini permanently out |
-| Planning | Two-model consensus, vote on divergence | Four independent plans, editorial harvest |
-| Config | Per-host, hand-synced | Shared contract + generated Codex files + 22-check audit |
-| Secrets | `export` in `~/.zshrc` | macOS Keychain + allowlisted broker |
-| Memory | Flat index | Three-tier router (763 notes) |
-| Model degradation | Unhandled | Implementation-fallback ladder |
-| Worktree base | `/tmp/` | `~/.agent-worktrees/` (after a reboot ate my work) |
+A single request to plan, edit, and review can leave the review rushed.  Assign each job a clear result.  Choose tools based on the access, judgment, and cost the job calls for.  Use a local test for a predictable check.  Choose a more capable reviewer when a mistake would be expensive to undo.  Check what a second call would cost before making it.
 
-**Dropped from the list:** NanoClaw REPL and the continuous-learning instinct system — both still installed, but I no longer use them enough to recommend. The Grafana per-tool-token pattern was generalized into the Keychain broker (#7).
+### 6.  Decide what happens at a usage limit
 
----
+An assistant may hit its quota partway through an edit.  Record what finished and inspect the current changes before handing the task off.  Keep paid fallbacks off unless you approve a specific run.  Before resuming, confirm the next session knows which changes already exist.
 
-## Install order
+### 7.  Verify the change you asked for
 
-1. **Worktree isolation** — costs nothing, blocks the most expensive mistake.
-2. **Review panel**, starting with two vendors.
-3. **Hookify** — after this you'll use it for everything else.
-4. **Memory router** — pays off in week three, not day one.
-5. **5–7** (fallback ladder, config audit, Keychain broker) once you're running two assistants.
-6. **Domain commands** — continuously, as friction appears.
+A passing test can cover a different behavior or an earlier version.  Identify the branch or commit under review, run the relevant check there, and try the changed behavior through its usual entry point.  Record what you ran and what happened.  Treat a skipped check as pending.
 
-Everything here is publicly installable. Patterns 1–8 and 10 live in [`claude-code-setup`](https://github.com/eric-basketbot/claude-code-setup) with an installer; Hookify (#9) comes from Anthropic's official marketplace.
+### 8.  Keep credentials out of prompts and files you share
 
-Questions or corrections: open an issue on either repo.
+A token pasted into a prompt or config can wind up in logs or a commit.  Use a credential store or the tool's documented secret input and grant access only to what the task needs.  Check the files and diff before sharing, then confirm the tool works without displaying the secret.
+
+### 9.  Approve publication separately
+
+A tested change can still need a decision about where and when it goes live.  Review the exact change or draft and confirm the destination before authorizing a push or publication.  If you approve it, check the result at the destination.
+
+## Advanced patterns
+
+### 10.  Give parallel sessions separate worktrees
+
+Two sessions in one Git checkout can pick up each other's edits or stage the wrong files.  Start each change in its own worktree and branch from the intended base.  Before editing or staging, run `git status --short --branch` and confirm the worktree path, branch, and changed files.
+
+### 11.  Compare plans before a costly change
+
+The first plan can miss a dependency or a simpler path.  Ask for independent approaches from the same task description, then compare their trade-offs.  Before editing, check that the chosen plan accounts for the dependencies and covers every acceptance check.
+
+### 12.  Ask for a fresh review
+
+The author can carry the same assumptions into a review.  Give another person or a fresh assistant session the task and the exact diff.  Keep earlier answers out of the request.  Ask what could break and how to check it.  Verify each finding against the change and record which reviews actually finished.
+
+### 13.  Make sure your checks actually ran
+
+A green result can come from a job that found nothing to check.  A service may even mark a request successful when it has reached a usage limit.  Look for the files processed or tests run.  For a new audit, try a known failure in a disposable copy and confirm the audit flags it.  Remove the trial change and rerun the audit.
+
+### 14.  Review and prune project memory
+
+Outdated notes can send a new session down the wrong path.  Keep a short index of current notes, link to supporting material, and archive decisions that no longer apply.  Spot-check a few entries against the project and follow their links.
+
+### 15.  Leave a handoff someone can resume
+
+A new session can waste time reconstructing half-finished work.  Write down the goal, current changes, the latest check result, and the next step.  Ask the incoming session to confirm the branch and working state before it edits anything.
+
+> The menu closes on Escape.  Focus still lands on the hidden link.  Start with the keyboard test.  Leave the rest of the page alone.
+
+### 16.  Write down repeatable jobs
+
+If you keep explaining how to do the same review or check, put the steps in a short procedure or a reusable command.  State what it needs and what output to expect.  Try it on a routine case and on a case where a required input is missing.
+
+### 17.  Test automatic checks before relying on them
+
+A reminder is easy to miss, and a hook can misfire.  Use an automatic check for a narrow rule the tool can reliably detect.  In a disposable checkout, try one case it should allow and one it should stop.  Check what happens if the check itself fails.
+
+### 18.  Give background jobs a stopping point
+
+An unattended job can repeat a failed action or keep running after it has what it needs.  Set an allowed scope, a retry limit, and a clear stopping condition.  Try a successful run and a forced failure.  For example, allow a background job to build a preview and run tests.  Stop on a failed check.  Give the job no credentials to publish the preview to production.
+
+## Two fictional examples
+
+### Keyboard navigation on a static library website
+
+Try handing this request to a fresh session.
+
+> Open the Hours menu with Enter.  Move to a link in the menu and press Escape.  Close the menu and put focus back on Hours.  Add a test that checks which control has focus.
+
+Suppose the first test only checks that the menu disappeared.  That test passes even if the next Tab starts at the top of the page.  Try the steps without a mouse.  Ask the reviewer where the next Tab lands and which assertion would catch a regression.
+
+### A color theme switcher in a drawing app
+
+Ask for a theme choice that persists after reload.  Use a separate worktree for the change.  Run the theme test and the drawing regression suite as concurrent jobs against the same commit, with separate test data and output folders.  Check each job's result.  In the app, switch themes, reload, and open a drawing to confirm the theme persists and the drawing's colors are intact.
+
+If both jobs use the same browser profile, one can reset the other’s theme.  Give each its own profile.  When they need the same device, let one finish before the other starts.
+
+For the individual checks, see the [worked examples](https://github.com/eric-basketbot/claude-code-setup/blob/main/docs/examples.md) in the companion pack.
