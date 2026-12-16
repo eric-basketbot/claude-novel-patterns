@@ -1,6 +1,6 @@
 # Working with coding assistants
 
-Version 2.0
+Version 2.1
 
 I start with a change I can check myself.  For a keyboard fix, I put the mouse down and try it.  When I ask for another review, I want to know which change the reviewer saw and what they tried.
 
@@ -12,6 +12,18 @@ The [companion setup](https://github.com/eric-basketbot/claude-code-setup) inclu
 ./install.sh --starter --dry-run
 ./install.sh --advanced --dry-run
 ```
+
+## What changed in 2.1
+
+[Try three short exercises](practice.md) before you use the guide on a real project.  You’ll choose between conflicting notes, turn a bug into a reusable check and spot a review that could describe two different patches.  Each exercise includes an answer you can reveal after making your decision.
+
+| If you are trying to… | Start with |
+|---|---|
+| Bring a new session up to speed | Practices 3, 14 and 15, then [find the right note](practice.md#1-did-the-right-note-turn-up) |
+| Stop a mistake from recurring | Practices 7, 16 and 17, then [decide what to reuse](practice.md#2-should-this-become-a-reusable-rule) |
+| Check an outside review | Practices 11, 12 and 13, then [inspect the evidence](practice.md#3-did-the-review-cover-the-change) |
+
+The [optional tools list](https://github.com/eric-basketbot/claude-code-setup/blob/v2.1.0/upstream-skills.md) covers search, testing and review.  The exercises work without any of them.
 
 ## Starter patterns
 
